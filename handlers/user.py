@@ -20,6 +20,7 @@ from ..models import (
     User,
 )
 from ..handlers.admin import find_game, find_user
+from ..timeutil import ensure_business_day
 from ..webui.render import maybe_render
 from ..webui.utils import audit
 from ..models import DailyNote
@@ -27,7 +28,7 @@ from ..models import DailyNote
 
 async def _today_note(session, user_id: int) -> str:
     """获取用户当日备注（无则返回空字符串）"""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = await ensure_business_day(session)
     result = await session.execute(
         select(DailyNote).where(
             DailyNote.user_id == user_id, DailyNote.note_date == today
@@ -89,6 +90,7 @@ async def handle_list(bot: Bot, event: MessageEvent, args: Message = CommandArg(
     is_super = await SUPERUSER(bot, event)
 
     async with get_session() as session:
+        await ensure_business_day(session)
         if is_super:
             # 管理员查看所有用户
             result = await session.execute(select(User).order_by(User.name))
@@ -175,6 +177,7 @@ async def handle_progress(bot: Bot, event: MessageEvent, args: Message = Command
     is_super = await SUPERUSER(bot, event)
 
     async with get_session() as session:
+        await ensure_business_day(session)
         if is_super:
             result = await session.execute(select(User).order_by(User.name))
             users = result.scalars().all()

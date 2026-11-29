@@ -1,8 +1,7 @@
 ﻿"""用户 API 路由"""
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -17,6 +16,8 @@ from ...models import (
     ReminderSetting,
     User,
 )
+from ...timeutil import ensure_business_day
+from ...checkins import register_checkin
 from ..routes.auth import require_user
 from ..utils import audit, get_client_ip
 from .reminders import TIME_RE
@@ -30,6 +31,7 @@ async def get_my_commissions(payload: dict = Depends(require_user)):
     user_id = int(payload.get("sub"))
 
     async with get_session() as session:
+        await ensure_business_day(session)
         result = await session.execute(
             select(Commission, Game)
             .join(Game, Commission.game_id == Game.id)
@@ -84,6 +86,7 @@ async def get_my_progress(payload: dict = Depends(require_user)):
     user_id = int(payload.get("sub"))
 
     async with get_session() as session:
+        await ensure_business_day(session)
         result = await session.execute(
             select(Commission, Game)
             .join(Game, Commission.game_id == Game.id)
@@ -135,8 +138,8 @@ async def get_my_messages(payload: dict = Depends(require_user)):
 async def get_my_note(payload: dict = Depends(require_user)):
     """获取当前用户当日备注"""
     user_id = int(payload.get("sub"))
-    today = datetime.now().strftime("%Y-%m-%d")
     async with get_session() as session:
+        today = await ensure_business_day(session)
         result = await session.execute(
             select(DailyNote).where(
                 DailyNote.user_id == user_id, DailyNote.note_date == today
@@ -148,7 +151,7 @@ async def get_my_note(payload: dict = Depends(require_user)):
 
 class UserCheckinRequest(BaseModel):
     game_id: int
-    count: int = 1
+    count: int = Field(1, gt=0, strict=True)
 
 
 @router.post("/me/checkin")
@@ -159,19 +162,15 @@ async def user_checkin(
     user_id = int(payload.get("sub"))
 
     async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
+        if await register_checkin(session, user_id, body.game_id, body.count) == 'missing':
+            raise HTTPException(status_code=404, detail="未找到该游戏记录，无法打卡")
         result = await session.execute(
             select(Commission).where(
                 Commission.user_id == user_id, Commission.game_id == body.game_id
             )
         )
-        commission = result.scalar_one_or_none()
-        if not commission:
-            raise HTTPException(status_code=404, detail="未找到该游戏记录，无法打卡")
-
-        delta = max(0, body.count)
-        commission.completed_count += delta
-        commission.checked_in = True
-        commission.last_checked_in_at = datetime.now()
+        commission = result.scalar_one()
 
         user_result = await session.execute(select(User).where(User.id == user_id))
         user = user_result.scalar_one_or_none()
@@ -180,7 +179,7 @@ async def user_checkin(
             "user",
             user.name if user else f"用户#{user_id}",
             "用户打卡",
-            detail=f"game_id={body.game_id} count={delta}",
+            detail=f"game_id={body.game_id} count={body.count}",
             ip=await get_client_ip(request, session),
         )
 

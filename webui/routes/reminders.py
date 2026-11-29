@@ -9,6 +9,7 @@ from sqlalchemy import select
 from ...database import get_session
 from ...handlers.admin import find_user
 from ...models import Commission, DailyNote, ReminderSetting, User
+from ...timeutil import ensure_business_day
 from ..reminder import DEFAULT_REMINDER_TEMPLATE, get_template, set_template
 from ..utils import audit, get_client_ip
 from .auth import require_admin
@@ -58,6 +59,7 @@ async def _validate_eligible(session, user: User) -> None:
 async def list_reminders(_: dict = Depends(require_admin)):
     """列出所有提醒设置（含用户信息与最后发送日期）"""
     async with get_session() as session:
+        today = await ensure_business_day(session)
         result = await session.execute(
             select(ReminderSetting, User)
             .join(User, ReminderSetting.user_id == User.id)
@@ -71,6 +73,7 @@ async def list_reminders(_: dict = Depends(require_admin)):
                 "enabled": rs.enabled,
                 "push_time": rs.push_time,
                 "last_sent_date": rs.last_sent_date,
+                "sent_today": rs.last_sent_date == today,
             }
             for rs, u in result.all()
         ]
@@ -201,8 +204,8 @@ async def reset_reminder_template(request: Request, _: dict = Depends(require_ad
 @router.get("/notes")
 async def list_today_notes(_: dict = Depends(require_admin)):
     """返回今日各用户备注映射 {user_id: content}"""
-    today = datetime.now().strftime("%Y-%m-%d")
     async with get_session() as session:
+        today = await ensure_business_day(session)
         result = await session.execute(
             select(DailyNote).where(DailyNote.note_date == today)
         )
@@ -215,9 +218,9 @@ async def set_today_note(
     user_id: int, body: NoteRequest, request: Request, _: dict = Depends(require_admin)
 ):
     """设置/清除用户当日备注（空内容清除）"""
-    today = datetime.now().strftime("%Y-%m-%d")
     content = body.content.strip()
     async with get_session() as session:
+        today = await ensure_business_day(session, for_write=True)
         user = (
             await session.execute(select(User).where(User.id == user_id))
         ).scalar_one_or_none()

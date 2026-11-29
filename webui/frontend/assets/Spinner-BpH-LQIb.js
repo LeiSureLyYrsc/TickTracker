@@ -1,0 +1,1 @@
+import{On as e,k as t,mt as n,v as r}from"./runtime-core.esm-bundler-DC3Tigql.js";import{t as i}from"./loader-circle-B7MKAtDV.js";var a=t({__name:`Spinner`,setup(t){return(t,a)=>(n(),r(e(i),{class:`h-4 w-4 animate-spin`}))}});export{a as t};

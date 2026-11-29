@@ -3,7 +3,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from sqlalchemy import select, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from .models import Base
@@ -49,6 +49,8 @@ COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("render_font", "VARCHAR(128) DEFAULT ''"),
         ("render_font_dir", "VARCHAR(256) DEFAULT './data/fonts'"),
         ("pinned_user_ids", "TEXT DEFAULT '[]'"),
+        # 业务日分界/每日重置小时（旧库补列后为 NULL，启动时用配置值回填）
+        ("reset_hour", "INTEGER"),
     ],
 }
 
@@ -128,6 +130,150 @@ async def _ensure_admin_user(session) -> None:
     await session.flush()
 
 
+async def _enable_sqlite_foreign_keys_async(connection) -> None:
+    """Set and verify FK enforcement on a raw aiosqlite connection."""
+    async with connection.execute("PRAGMA foreign_keys=ON"):
+        pass
+    async with connection.execute("PRAGMA foreign_keys") as cursor:
+        enabled = await cursor.fetchone()
+    if enabled is None or enabled[0] != 1:
+        raise RuntimeError("SQLite failed to enable foreign-key enforcement")
+
+
+def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    """Enable FK enforcement before SQLite starts a transaction on this connection."""
+    # SQLite ignores PRAGMA foreign_keys changes inside an active transaction. The
+    # SQLAlchemy ``connect`` event runs as the aiosqlite DBAPI connection is created,
+    # so execute it here rather than from an ``engine.begin()`` startup block.
+    # aiosqlite's adapted synchronous cursor returns awaitables for result access,
+    # so use SQLAlchemy's run_async bridge rather than calling fetchone directly.
+    dbapi_connection.run_async(_enable_sqlite_foreign_keys_async)
+
+
+def _find_orphaned_user_references(conn) -> tuple[list[str], int]:
+    """Return diagnostics for persisted user_id values that have no users row.
+
+    Query the mapped ownership columns directly instead of relying only on
+    ``PRAGMA foreign_key_check``: older databases may have these columns but no
+    actual FK constraint, and those rows could otherwise be adopted by a reused
+    user ID.
+    """
+    user_table = Base.metadata.tables["users"]
+    existing_tables = {
+        row[0]
+        for row in conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    diagnostics: list[str] = []
+    highest_orphaned_id = 0
+
+    for table in Base.metadata.tables.values():
+        if table.name not in existing_tables:
+            continue
+
+        # An older/incomplete schema may not yet have this mapped column.
+        quoted_name = table.name.replace('"', '""')
+        existing_columns = {
+            row[1]
+            for row in conn.exec_driver_sql(
+                f'PRAGMA table_info("{quoted_name}")'
+            ).fetchall()
+        }
+        for foreign_key in table.foreign_keys:
+            if foreign_key.target_fullname != "users.id":
+                continue
+            owner_column = foreign_key.parent
+            if owner_column.name not in existing_columns:
+                continue
+
+            orphan_join = table.outerjoin(
+                user_table, owner_column == user_table.c.id
+            )
+            orphan_filter = owner_column.is_not(None) & user_table.c.id.is_(None)
+            count, highest_id = conn.execute(
+                select(func.count(), func.max(owner_column))
+                .select_from(orphan_join)
+                .where(orphan_filter)
+            ).one()
+            if not count:
+                continue
+            highest_orphaned_id = max(highest_orphaned_id, highest_id)
+
+            sample_ids = conn.execute(
+                select(owner_column)
+                .select_from(orphan_join)
+                .where(orphan_filter)
+                .distinct()
+                .limit(5)
+            ).scalars().all()
+            diagnostics.append(
+                f"{table.name}.{owner_column.name}: {count} row(s), "
+                f"orphan user_id sample={list(sample_ids)}"
+            )
+
+    return diagnostics, highest_orphaned_id
+
+
+def _ensure_user_id_sequence(conn) -> None:
+    """Create/seed a durable high-water mark for user IDs.
+
+    A side table avoids rebuilding an existing ``users`` table just to add
+    SQLite's AUTOINCREMENT keyword. Once initialized, user IDs allocated by the
+    ORM remain consumed even after their user rows are deleted. On an old DB,
+    only the largest still-present user ID can be recovered; deleted IDs from
+    before this mechanism existed are unknowable unless separately recorded.
+    """
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS user_id_sequence ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "last_id INTEGER NOT NULL CHECK (last_id >= 0))"
+    )
+    conn.exec_driver_sql(
+        "INSERT OR IGNORE INTO user_id_sequence (id, last_id) "
+        "VALUES (1, (SELECT COALESCE(MAX(id), 0) FROM users))"
+    )
+    # Respect explicitly inserted IDs and old schema data without ever moving
+    # the persistent high-water mark backwards.
+    conn.exec_driver_sql(
+        "UPDATE user_id_sequence "
+        "SET last_id = MAX(last_id, (SELECT COALESCE(MAX(id), 0) FROM users)) "
+        "WHERE id = 1"
+    )
+
+
+def _reserve_user_id(_mapper, connection, user) -> None:
+    """Assign and persist a never-reused ID for a newly inserted ORM user."""
+    if user.id is None:
+        result = connection.exec_driver_sql(
+            "UPDATE user_id_sequence SET last_id = last_id + 1 "
+            "WHERE id = 1 AND last_id < 9223372036854775807"
+        )
+        if result.rowcount != 1:
+            raise RuntimeError(
+                "User ID sequence is missing or exhausted; restart database "
+                "initialization or inspect user_id_sequence"
+            )
+        user.id = connection.exec_driver_sql(
+            "SELECT last_id FROM user_id_sequence WHERE id = 1"
+        ).scalar_one()
+        return
+
+    # Permit explicit IDs only above the high-water mark. Re-accepting any
+    # lower ID could revive ownership/old JWT subjects, even if the user row
+    # itself has since been deleted.
+    result = connection.exec_driver_sql(
+        "UPDATE user_id_sequence SET last_id = ? "
+        "WHERE id = 1 AND last_id < ?",
+        (user.id, user.id),
+    )
+    if result.rowcount != 1:
+        raise RuntimeError(
+            f"User ID {user.id} is already reserved or the user ID sequence is "
+            "missing; initialize the database and allocate a new ID"
+        )
+
+
 def get_engine():
     return _engine
 
@@ -146,17 +292,60 @@ async def init_db(db_path: str) -> None:
 
     db_url = f"sqlite+aiosqlite:///{db_path}"
     _engine = create_async_engine(db_url, echo=False)
+    event.listen(_engine.sync_engine, "connect", _enable_sqlite_foreign_keys)
     _async_session_factory = async_sessionmaker(
         _engine, class_=AsyncSession, expire_on_commit=False
     )
 
-    # 创建所有表
-    async with _engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(_migrate_columns)
+    try:
+        # 创建所有表、轻量迁移后，在任何新用户（包括管理员）创建前检查
+        # 旧数据。不能自动删除 orphan：阻止启动，避免新账号复用 user_id 后
+        # 继承旧账号数据，并让运维明确备份、审查和处理遗留记录。
+        async with _engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(_migrate_columns)
+            await conn.run_sync(_ensure_user_id_sequence)
+            orphaned_references, highest_orphaned_id = await conn.run_sync(
+                _find_orphaned_user_references
+            )
+            if highest_orphaned_id:
+                # Orphan IDs are evidence of prior user-owned history. Persist
+                # the high-water mark even though startup fails, so after an
+                # operator archives/reconciles that history we still do not
+                # issue one of those former IDs again.
+                await conn.exec_driver_sql(
+                    "UPDATE user_id_sequence "
+                    "SET last_id = MAX(last_id, ?) WHERE id = 1",
+                    (highest_orphaned_id,),
+                )
+            # The transaction commits before raising below so any reserved IDs
+            # from orphaned history survive the fail-closed startup.
+        if orphaned_references:
+            raise RuntimeError(
+                "SQLite contains orphaned user references; database startup "
+                "was stopped to prevent a new account from inheriting them. "
+                "No historical rows were deleted. Operational steps: stop the "
+                "service; back up the database; inspect the listed tables and "
+                "sample IDs; explicitly archive/reconcile the affected rows "
+                "without discarding required history; then retry startup. "
+                "Details: "
+                + "; ".join(orphaned_references)
+            )
+    except Exception:
+        # Startup can be retried in-process after an operator repairs the database.
+        await _engine.dispose()
+        _engine = None
+        _async_session_factory = None
+        raise
+
+    from .models import User
+
+    # Register once per process. The connection-local counter update and user
+    # insert share one transaction, so committed IDs cannot be reused on delete.
+    if not event.contains(User, "before_insert", _reserve_user_id):
+        event.listen(User, "before_insert", _reserve_user_id)
 
     # 统一用户系统：确保存在 role='admin' 的管理员账号（从遗留 AuthSettings 迁移）
-    from .models import User
     from .webui.auth import hash_password
     import random
     import string
@@ -185,10 +374,11 @@ async def init_db(db_path: str) -> None:
 
 async def close_db() -> None:
     """关闭数据库连接"""
-    global _engine
+    global _engine, _async_session_factory
     if _engine:
         await _engine.dispose()
         _engine = None
+    _async_session_factory = None
 
 
 @asynccontextmanager

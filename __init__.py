@@ -59,12 +59,15 @@ async def _on_startup():
 
     from .database import init_db
     from .scheduler import start_scheduler
+    from .timeutil import init_reset_hour
     from .webui.server import start_webui_server
 
     logger.info(f"[代肝追踪] 初始化数据库: {config.commision_db_path}")
     await init_db(config.commision_db_path)
 
-    start_scheduler(reset_hour=config.commision_tracker_reset_hour)
+    # 重置小时以数据库为准（可在管理端修改），首次/旧库回填用配置默认值
+    reset_hour = await init_reset_hour(config.commision_tracker_reset_hour)
+    start_scheduler(reset_hour=reset_hour)
     
     await start_webui_server(
         host=config.commision_tracker_host,

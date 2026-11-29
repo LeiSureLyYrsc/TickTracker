@@ -1,6 +1,5 @@
 """管理员命令 handlers"""
 import re
-from datetime import datetime
 
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageEvent
@@ -9,7 +8,9 @@ from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
 from sqlalchemy import delete, select, update
 
+from ..checkins import register_checkin
 from ..database import get_session
+from ..timeutil import ensure_business_day
 from ..models import (
     Commission,
     Game,
@@ -518,6 +519,7 @@ async def handle_checkin(bot: Bot, event: MessageEvent, args: Message = CommandA
             await cmd_checkin.finish("次数必须大于0")
 
     async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
         game = await find_game(session, game_name)
         if not game:
             await cmd_checkin.finish(f"未找到游戏「{game_name}」")
@@ -526,9 +528,8 @@ async def handle_checkin(bot: Bot, event: MessageEvent, args: Message = CommandA
             await cmd_checkin.finish(f"未找到用户「{user_name}」")
 
         comm = await get_or_create_commission(session, user.id, game.id)
-        comm.completed_count += count
-        comm.checked_in = True
-        comm.last_checked_in_at = datetime.now()
+        await register_checkin(session, user.id, game.id, count)
+        await session.refresh(comm)
         await audit(session, "qq", event.get_user_id(), "打卡", target=f"用户「{user.name}」- 游戏「{game.name}」", detail=f"+{count} completed={comm.completed_count}")
         await cmd_checkin.finish(
             f"已为用户「{user.name}」的游戏「{game.name}」打卡 +{count}\n"
@@ -634,6 +635,7 @@ async def handle_reset(bot: Bot, event: MessageEvent, args: Message = CommandArg
     user_name, game_name = parts[0], parts[1]
 
     async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
         user = await find_user(session, user_name)
         if not user:
             await cmd_reset.finish(f"未找到用户「{user_name}」")

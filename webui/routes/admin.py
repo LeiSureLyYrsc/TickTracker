@@ -1,12 +1,13 @@
 """管理员 API 路由（数据管理）"""
-from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
-from sqlalchemy import or_, select, update
+from pydantic import BaseModel, Field
+from sqlalchemy import case, or_, select, update
 
 from ...database import get_session
+from ...checkins import register_checkin
+from ...timeutil import ensure_business_day, save_reset_hour, shanghai_now_naive
 from ...models import (
     AuditLog,
     Commission,
@@ -500,6 +501,7 @@ async def delete_game_alias(game_id: int, alias_name: str, request: Request, _: 
 async def list_commissions(_: dict = Depends(require_admin)):
     """获取所有代肝记录"""
     async with get_session() as session:
+        await ensure_business_day(session)
         result = await session.execute(
             select(Commission, User, Game)
             .join(User, Commission.user_id == User.id)
@@ -526,7 +528,7 @@ async def list_commissions(_: dict = Depends(require_admin)):
 
 
 class UpdateCommissionRequest(BaseModel):
-    completed_count: Optional[int] = None
+    completed_count: Optional[int] = Field(None, ge=0, strict=True)
     checked_in: Optional[bool] = None
 
 
@@ -534,6 +536,7 @@ class UpdateCommissionRequest(BaseModel):
 async def update_commission(commission_id: int, body: UpdateCommissionRequest, request: Request, _: dict = Depends(require_admin)):
     """更新代肝记录"""
     async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
         result = await session.execute(select(Commission).where(Commission.id == commission_id))
         comm = result.scalar_one_or_none()
         if not comm:
@@ -543,7 +546,7 @@ async def update_commission(commission_id: int, body: UpdateCommissionRequest, r
         if body.checked_in is not None:
             comm.checked_in = body.checked_in
             if body.checked_in:
-                comm.last_checked_in_at = datetime.now()
+                comm.last_checked_in_at = shanghai_now_naive()
         await audit(
             session,
             "admin",
@@ -754,21 +757,19 @@ async def delete_group_commission(
 class CheckinRequest(BaseModel):
     user_id: int
     game_id: int
-    count: int = 1
+    count: int = Field(1, gt=0, strict=True)
 
 @router.post("/checkin")
 async def admin_checkin(body: CheckinRequest, request: Request, _: dict = Depends(require_admin)):
     """管理员为用户打卡"""
     async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
+        if await register_checkin(session, body.user_id, body.game_id, body.count) == 'missing':
+            raise HTTPException(status_code=404, detail="代肝记录不存在")
         result = await session.execute(
             select(Commission).where(Commission.user_id == body.user_id, Commission.game_id == body.game_id)
         )
-        comm = result.scalar_one_or_none()
-        if not comm:
-            raise HTTPException(status_code=404, detail="代肝记录不存在")
-        comm.completed_count += body.count
-        comm.checked_in = True
-        comm.last_checked_in_at = datetime.now()
+        comm = result.scalar_one()
 
         user = await session.execute(select(User).where(User.id == body.user_id))
         u = user.scalar_one_or_none()
@@ -785,6 +786,56 @@ async def admin_checkin(body: CheckinRequest, request: Request, _: dict = Depend
             ip=await get_client_ip(request, session),
         )
         return {"message": "打卡成功"}
+
+
+class BatchCheckinItem(BaseModel):
+    user_id: int
+    game_id: int
+
+
+class BatchCheckinRequest(BaseModel):
+    items: list[BatchCheckinItem]
+    skip_checked: bool = True
+
+
+@router.post("/checkin/batch")
+async def admin_checkin_batch(
+    body: BatchCheckinRequest, request: Request, _: dict = Depends(require_admin)
+):
+    """批量打卡。
+
+    skip_checked=True（默认）时跳过今日已打卡项，避免重复累加已完成次数；
+    已存在的记录每次成功打卡会 +1 已完成次数并标记今日已打卡。
+    """
+    results: list[dict] = []
+    checked = skipped = missing = 0
+    async with get_session() as session:
+        await ensure_business_day(session, for_write=True)
+        ip = await get_client_ip(request, session)
+        for item in body.items:
+            outcome = await register_checkin(
+                session, item.user_id, item.game_id, 1, only_unchecked=body.skip_checked,
+            )
+            checked += outcome == 'checked'
+            skipped += outcome == 'already'
+            missing += outcome == 'missing'
+            results.append({**item.model_dump(), 'status': outcome})
+
+        if checked:
+            await audit(
+                session,
+                "admin",
+                "admin",
+                "批量打卡",
+                detail=f"checked={checked} skipped={skipped} missing={missing}",
+                ip=ip,
+            )
+        return {
+            "results": results,
+            "checked": checked,
+            "skipped": skipped,
+            "missing": missing,
+        }
 
 
 # ---- 留言管理 ----
@@ -886,6 +937,8 @@ class UpdateSettingsRequest(BaseModel):
     render_template: Optional[str] = None
     render_font: Optional[str] = None
     render_font_dir: Optional[str] = None
+    # 每日重置 / 业务日分界小时（0–23）
+    reset_hour: Optional[int] = Field(None, ge=0, le=23, strict=True)
 
 
 def _settings_to_dict(s) -> dict:
@@ -901,7 +954,7 @@ def _settings_to_dict(s) -> dict:
         "smtp_host": s.smtp_host,
         "smtp_port": s.smtp_port,
         "smtp_user": s.smtp_user,
-        "smtp_password": s.smtp_password,
+        "smtp_password": None,  # 只写字段，空白表单不会带回已有凭据
         "smtp_from": s.smtp_from,
         "smtp_security": s.smtp_security,
         "allow_email_binding": s.allow_email_binding,
@@ -916,6 +969,7 @@ def _settings_to_dict(s) -> dict:
         "render_template": s.render_template,
         "render_font": s.render_font,
         "render_font_dir": s.render_font_dir,
+        "reset_hour": s.reset_hour,
     }
 
 
@@ -948,6 +1002,7 @@ async def update_settings(body: UpdateSettingsRequest, request: Request, _: dict
             settings = SystemSettings(id=1)
             session.add(settings)
         changes = []
+        effective_hour: int | None = None
         for field in [
             "reverse_proxy",
             "allow_avatar_upload",
@@ -970,12 +1025,15 @@ async def update_settings(body: UpdateSettingsRequest, request: Request, _: dict
             "render_font_dir",
         ]:
             value = getattr(body, field)
-            if value is not None:
+            if value is not None and getattr(settings, field) != value:
                 setattr(settings, field, value)
-                changes.append(f"{field}={value}")
+                changes.append(field)  # 只记录变更字段名，不记录配置值或凭据
         if body.passkey_rp_ids is not None:
             settings.passkey_rp_ids = json.dumps(body.passkey_rp_ids, ensure_ascii=False)
-            changes.append(f"passkey_rp_ids={body.passkey_rp_ids}")
+            changes.append("passkey_rp_ids")
+        if body.reset_hour is not None and settings.reset_hour != body.reset_hour:
+            effective_hour = await save_reset_hour(session, body.reset_hour)
+            changes.append(f"reset_hour={body.reset_hour}")
         await session.flush()
         await audit(
             session,
@@ -985,7 +1043,12 @@ async def update_settings(body: UpdateSettingsRequest, request: Request, _: dict
             detail=", ".join(changes) or "无变更",
             ip=await get_client_ip(request, session),
         )
-        return _settings_to_dict(settings)
+        result = _settings_to_dict(settings)
+    if effective_hour is not None:
+        from ...scheduler import apply_reset_hour_after_commit
+
+        apply_reset_hour_after_commit(effective_hour)
+    return result
 
 
 # ---- 置顶用户（代肝数据/今日进度排序） ----
@@ -1085,7 +1148,13 @@ async def list_audit_logs(
 ):
     """获取审计日志（按时间倒序）"""
     async with get_session() as session:
-        query = select(AuditLog).order_by(AuditLog.id.desc())
+        # 旧版本把整份设置序列化到日志；不要尝试解析其中任意格式的密码。
+        # 同时保护搜索，避免旧明文通过关键字查询结果泄露。
+        safe_detail = case((
+            (AuditLog.action == '修改系统设置') & AuditLog.detail.contains('smtp_password='),
+            '旧版系统设置变更详情已隐藏',
+        ), else_=AuditLog.detail)
+        query = select(AuditLog, safe_detail).order_by(AuditLog.id.desc())
         if q.strip():
             like = f"%{q.strip()}%"
             query = query.where(
@@ -1093,13 +1162,13 @@ async def list_audit_logs(
                     AuditLog.actor_name.like(like),
                     AuditLog.action.like(like),
                     AuditLog.target.like(like),
-                    AuditLog.detail.like(like),
+                    safe_detail.like(like),
                     AuditLog.ip.like(like),
                 )
             )
         query = query.offset(max(0, offset)).limit(min(max(1, limit), 500))
         result = await session.execute(query)
-        logs = result.scalars().all()
+        logs = result.all()
         return [
             {
                 "id": l.id,
@@ -1108,8 +1177,8 @@ async def list_audit_logs(
                 "actor_name": l.actor_name,
                 "action": l.action,
                 "target": l.target,
-                "detail": l.detail,
+                "detail": detail,
                 "ip": l.ip,
             }
-            for l in logs
+            for l, detail in logs
         ]

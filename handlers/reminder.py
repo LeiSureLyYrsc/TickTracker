@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 
 from ..database import get_session
 from ..models import Commission, DailyNote, ReminderSetting, User
+from ..timeutil import ensure_business_day
 from ..webui.reminder import (
     DEFAULT_REMINDER_TEMPLATE,
     build_reminder_message,
@@ -189,6 +190,7 @@ async def handle_reminder_status(bot: Bot, event: MessageEvent, args: Message = 
     """ /代肝提醒状态 - 管理员查看全部，用户查看自己 """
     is_super = await SUPERUSER(bot, event)
     async with get_session() as session:
+        today = await ensure_business_day(session)
         if is_super:
             rows = (
                 await session.execute(
@@ -204,7 +206,7 @@ async def handle_reminder_status(bot: Bot, event: MessageEvent, args: Message = 
                 state = "开启" if rs.enabled else "关闭"
                 lines.append(
                     f"[{u.name}] QQ:{u.qq_id or '未绑定'} | {state} | 时间 {rs.push_time} | "
-                    f"今日已发:{'是' if rs.last_sent_date == datetime.now().strftime('%Y-%m-%d') else '否'}"
+                    f"今日已发:{'是' if rs.last_sent_date == today else '否'}"
                 )
             await cmd_reminder_status.finish("\n".join(lines))
         else:
@@ -222,7 +224,7 @@ async def handle_reminder_status(bot: Bot, event: MessageEvent, args: Message = 
             state = "开启" if rs.enabled else "关闭"
             await cmd_reminder_status.finish(
                 f"您的代肝提醒：{state}\n推送时间：{rs.push_time}\n"
-                f"今日已发送：{'是' if rs.last_sent_date == datetime.now().strftime('%Y-%m-%d') else '否'}"
+                f"今日已发送：{'是' if rs.last_sent_date == today else '否'}"
             )
 
 
@@ -299,8 +301,8 @@ async def handle_note_set(bot: Bot, event: MessageEvent, args: Message = Command
     if not content:
         await cmd_note_set.finish("备注内容不能为空")
 
-    today = datetime.now().strftime("%Y-%m-%d")
     async with get_session() as session:
+        today = await ensure_business_day(session, for_write=True)
         user = await find_user(session, user_name)
         if not user:
             await cmd_note_set.finish(f"未找到用户「{user_name}」")
@@ -325,8 +327,8 @@ async def handle_note_clear(bot: Bot, event: MessageEvent, args: Message = Comma
     user_name = args.extract_plain_text().strip()
     if not user_name:
         await cmd_note_clear.finish("用法：/代肝备注清除 用户名")
-    today = datetime.now().strftime("%Y-%m-%d")
     async with get_session() as session:
+        today = await ensure_business_day(session, for_write=True)
         user = await find_user(session, user_name)
         if not user:
             await cmd_note_clear.finish(f"未找到用户「{user_name}」")

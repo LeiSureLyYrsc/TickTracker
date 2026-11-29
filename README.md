@@ -33,7 +33,7 @@ pip install -e .
 | `commision_tracker_server_url` | 对外访问地址 | `http://localhost:8080` |
 | `commision_tracker_jwt_secret` | WebUI JWT 签名密钥（务必改为强随机值） | 占位 |
 | `commision_tracker_code_expire` | 登录验证码有效期（秒） | `300` |
-| `commision_tracker_reset_hour` | 每日打卡重置时间（24 小时制） | `4` |
+| `commision_tracker_reset_hour` | 初始业务日分界（北京时间，0–23）。之后在管理端修改，当前业务日仍按原时间结束 | `4` |
 
 > 首次启动会生成一个随机的初始管理员密码并打印到控制台，请及时通过 WebUI 或 `/代肝管理员密码设置` 修改。
 

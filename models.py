@@ -305,6 +305,27 @@ class SystemSettings(Base):
     # 置顶用户 ID（JSON 数组）：管理端「代肝数据」「今日进度」按此优先排序
     pinned_user_ids: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
 
+    # ---- 业务日分界 ----
+    # 每日打卡重置时间（24 小时制），同时也是「业务日」的分界点。可在管理端设置中修改。
+    reset_hour: Mapped[int] = mapped_column(Integer, default=4, nullable=False)
+
+
+class BusinessDayState(Base):
+    """持久化的业务日边界状态（单行，避免在旧表上做列迁移）。"""
+
+    __tablename__ = "business_day_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    # 当前进行中的业务日；YYYY-MM-DD
+    active_day: Mapped[str] = mapped_column(String(10), nullable=False)
+    # 当前业务日原定结束时使用的小时
+    effective_hour: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 管理员期望采用的小时；仅在当前业务日结束时升级为 effective_hour
+    desired_hour: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
 
 class AuditLog(Base):
     """审计日志表"""
