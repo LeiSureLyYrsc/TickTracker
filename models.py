@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -38,6 +39,8 @@ class User(Base):
     avatar_path: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # 是否停用 WebUI 登录（管理员不受影响）
     login_disabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # 管理员设置的长期备注（与每日备注 DailyNote 独立，结转不清除）
+    persistent_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -176,6 +179,16 @@ class Commission(Base):
     last_checked_in_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
+    # 管理员置顶（仅影响管理端排序）
+    pinned: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # 暂停：仅从管理端批量/今日操作中隐藏，不影响手动打卡权限
+    paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    # 管理员设置的长期备注（结转不清除；仅管理员与本人可见）
+    persistent_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user: Mapped["User"] = relationship("User", back_populates="commissions")
     game: Mapped["Game"] = relationship("Game", back_populates="commissions")

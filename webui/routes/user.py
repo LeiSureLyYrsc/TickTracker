@@ -52,6 +52,9 @@ async def get_my_commissions(payload: dict = Depends(require_user)):
                 "last_checked_in_at": (
                     c.last_checked_in_at.isoformat() if c.last_checked_in_at else None
                 ),
+                # 暂停仅用于前端隐藏/标注，打卡权限不变
+                "paused": bool(c.paused),
+                "persistent_note": c.persistent_note,
             }
             for c, g in records
         ]
@@ -136,7 +139,7 @@ async def get_my_messages(payload: dict = Depends(require_user)):
 
 @router.get("/me/note")
 async def get_my_note(payload: dict = Depends(require_user)):
-    """获取当前用户当日备注"""
+    """获取当前用户当日备注与账号长期备注（仅本人可见）"""
     user_id = int(payload.get("sub"))
     async with get_session() as session:
         today = await ensure_business_day(session)
@@ -146,7 +149,13 @@ async def get_my_note(payload: dict = Depends(require_user)):
             )
         )
         note = result.scalar_one_or_none()
-        return {"content": note.content if note else ""}
+        account_note = await session.scalar(
+            select(User.persistent_note).where(User.id == user_id)
+        )
+        return {
+            "content": note.content if note else "",
+            "account_note": account_note or None,
+        }
 
 
 class UserCheckinRequest(BaseModel):

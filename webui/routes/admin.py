@@ -29,6 +29,24 @@ from sqlalchemy.orm import selectinload
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
+# 长期备注最大长度（用户与代肝记录共用）
+MAX_PERSISTENT_NOTE_LEN = 500
+
+
+def _normalize_persistent_note(value: str | None) -> str | None:
+    """规范化长期备注：去首尾空白，空串/None 视为清除，超长则拒绝。"""
+    if value is None:
+        return None
+    note = value.strip()
+    if not note:
+        return None
+    if len(note) > MAX_PERSISTENT_NOTE_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"备注不能超过 {MAX_PERSISTENT_NOTE_LEN} 个字符",
+        )
+    return note
+
 
 # ---- 游戏组管理 ----
 
@@ -158,6 +176,7 @@ async def list_users(_: dict = Depends(require_admin)):
                 "email": u.email,
                 "email_verified": u.email_verified,
                 "login_disabled": u.login_disabled,
+                "persistent_note": u.persistent_note,
                 "created_at": u.created_at.isoformat(),
                 "aliases": [a.alias for a in u.aliases],
             }
@@ -196,6 +215,8 @@ class UpdateUserRequest(BaseModel):
     move_old_to_alias: Optional[bool] = False
     email: Optional[str] = None
     login_disabled: Optional[bool] = None
+    # 长期备注：None=不修改，空字符串=清除
+    persistent_note: Optional[str] = None
 
 
 @router.patch("/users/{user_id}")
@@ -250,6 +271,13 @@ async def update_user(user_id: int, body: UpdateUserRequest, request: Request, _
             user.login_disabled = body.login_disabled
             changes.append(f"login_disabled={body.login_disabled}")
 
+        if body.persistent_note is not None:
+            note = _normalize_persistent_note(body.persistent_note)
+            if note != user.persistent_note:
+                user.persistent_note = note
+                # 审计只记录是否设置，不落备注原文
+                changes.append("persistent_note=已设置" if note else "persistent_note=已清除")
+
         await audit(
             session, "admin", "admin", "更新用户",
             target=f"用户「{user.name}」", detail=", ".join(changes) or "无变更",
@@ -262,6 +290,7 @@ async def update_user(user_id: int, body: UpdateUserRequest, request: Request, _
             "qq_id": user.qq_id,
             "email": user.email,
             "login_disabled": user.login_disabled,
+            "persistent_note": user.persistent_note,
         }
 
 
@@ -522,6 +551,9 @@ async def list_commissions(_: dict = Depends(require_admin)):
                 "completed_count": c.completed_count,
                 "checked_in": c.checked_in,
                 "last_checked_in_at": c.last_checked_in_at.isoformat() if c.last_checked_in_at else None,
+                "pinned": bool(c.pinned),
+                "paused": bool(c.paused),
+                "persistent_note": c.persistent_note,
             }
             for c, u, g in records
         ]
@@ -530,33 +562,64 @@ async def list_commissions(_: dict = Depends(require_admin)):
 class UpdateCommissionRequest(BaseModel):
     completed_count: Optional[int] = Field(None, ge=0, strict=True)
     checked_in: Optional[bool] = None
+    # 增量标记：None=不修改
+    pinned: Optional[bool] = None
+    paused: Optional[bool] = None
+    # 长期备注：None=不修改，空字符串=清除
+    persistent_note: Optional[str] = None
 
 
 @router.patch("/commissions/{commission_id}")
 async def update_commission(commission_id: int, body: UpdateCommissionRequest, request: Request, _: dict = Depends(require_admin)):
-    """更新代肝记录"""
+    """更新代肝记录（已完成/打卡/置顶/暂停/长期备注，均为增量更新）"""
     async with get_session() as session:
         await ensure_business_day(session, for_write=True)
         result = await session.execute(select(Commission).where(Commission.id == commission_id))
         comm = result.scalar_one_or_none()
         if not comm:
             raise HTTPException(status_code=404, detail="代肝记录不存在")
+        changes: list[str] = []
         if body.completed_count is not None:
             comm.completed_count = body.completed_count
         if body.checked_in is not None:
             comm.checked_in = body.checked_in
             if body.checked_in:
                 comm.last_checked_in_at = shanghai_now_naive()
+        if body.pinned is not None and bool(comm.pinned) != body.pinned:
+            comm.pinned = body.pinned
+            changes.append(f"pinned={body.pinned}")
+        if body.paused is not None and bool(comm.paused) != body.paused:
+            comm.paused = body.paused
+            changes.append(f"paused={body.paused}")
+        if body.persistent_note is not None:
+            note = _normalize_persistent_note(body.persistent_note)
+            if note != comm.persistent_note:
+                comm.persistent_note = note
+                # 审计只记录是否设置，不落备注原文
+                changes.append("persistent_note=已设置" if note else "persistent_note=已清除")
+        detail = (
+            f"completed_count={body.completed_count} checked_in={body.checked_in}"
+        )
+        if changes:
+            detail = f"{detail} {', '.join(changes)}"
         await audit(
             session,
             "admin",
             "admin",
             "更新代肝记录",
             target=f"代肝记录#{commission_id}",
-            detail=f"completed_count={body.completed_count} checked_in={body.checked_in}",
+            detail=detail,
             ip=await get_client_ip(request, session),
         )
-        return {"message": "更新成功"}
+        return {
+            "message": "更新成功",
+            "id": comm.id,
+            "completed_count": comm.completed_count,
+            "checked_in": comm.checked_in,
+            "pinned": bool(comm.pinned),
+            "paused": bool(comm.paused),
+            "persistent_note": comm.persistent_note,
+        }
 
 
 class CreateCommissionRequest(BaseModel):
@@ -796,6 +859,7 @@ class BatchCheckinItem(BaseModel):
 class BatchCheckinRequest(BaseModel):
     items: list[BatchCheckinItem]
     skip_checked: bool = True
+    skip_paused: bool = True
 
 
 @router.post("/checkin/batch")
@@ -805,20 +869,23 @@ async def admin_checkin_batch(
     """批量打卡。
 
     skip_checked=True（默认）时跳过今日已打卡项，避免重复累加已完成次数；
+    skip_paused=True（默认）时跳过已暂停项，避免旧页面在暂停后仍补打卡。
     已存在的记录每次成功打卡会 +1 已完成次数并标记今日已打卡。
     """
     results: list[dict] = []
-    checked = skipped = missing = 0
+    checked = skipped = missing = paused = 0
     async with get_session() as session:
         await ensure_business_day(session, for_write=True)
         ip = await get_client_ip(request, session)
         for item in body.items:
             outcome = await register_checkin(
-                session, item.user_id, item.game_id, 1, only_unchecked=body.skip_checked,
+                session, item.user_id, item.game_id, 1,
+                only_unchecked=body.skip_checked, skip_paused=body.skip_paused,
             )
             checked += outcome == 'checked'
             skipped += outcome == 'already'
             missing += outcome == 'missing'
+            paused += outcome == 'paused'
             results.append({**item.model_dump(), 'status': outcome})
 
         if checked:
@@ -827,7 +894,7 @@ async def admin_checkin_batch(
                 "admin",
                 "admin",
                 "批量打卡",
-                detail=f"checked={checked} skipped={skipped} missing={missing}",
+                detail=f"checked={checked} skipped={skipped} missing={missing} paused={paused}",
                 ip=ip,
             )
         return {
@@ -835,6 +902,7 @@ async def admin_checkin_batch(
             "checked": checked,
             "skipped": skipped,
             "missing": missing,
+            "paused": paused,
         }
 
 

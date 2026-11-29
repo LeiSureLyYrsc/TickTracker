@@ -20,6 +20,13 @@ COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("email_verified", "BOOLEAN DEFAULT 0"),
         ("avatar_path", "VARCHAR(128)"),
         ("login_disabled", "BOOLEAN DEFAULT 0"),
+        ("persistent_note", "TEXT"),
+    ],
+    "commissions": [
+        # 旧库补列：与模型一致，NOT NULL DEFAULT 0 表示未置顶 / 未暂停
+        ("pinned", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("paused", "BOOLEAN NOT NULL DEFAULT 0"),
+        ("persistent_note", "TEXT"),
     ],
     "auth_settings": [
         ("admin_name", "VARCHAR(64) DEFAULT 'admin'"),
